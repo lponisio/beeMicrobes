@@ -4,7 +4,7 @@
 # You'll also need to do a docker pull for the most recent version of qiime2
 docker pull quay.io/qiime2/qiime2:2026.10
 
-# Set working directory to YOURPATHHERE/beeMicrobes_saved/beeMicrobes_pipeline_output/merged/16s/final
+# Set working directory to YOURPATHHERE/beeMicrobes_saved/beeMicrobes_pipeline_output/
 cd /Users/nevincullen/University\ of\ Oregon\ Dropbox/Nevin\ Cullen/beeMicrobes_saved/beeMicrobes_pipeline_output/
 
 # ignore the "bash: tab-qiime: no such file or directory", qiime can't find an irrelevant helper file
