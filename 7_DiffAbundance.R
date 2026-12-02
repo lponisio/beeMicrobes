@@ -17,14 +17,8 @@ library(tidyverse)
 library(phyloseq) #bioconductor
 library(qiime2R) #github
 library(ALDEx3)
-#library(microbiome) #bioconductor
-#library(ANCOMBC)
-#remotes::install_version("rbiom", version = "1.0.3") # need older version of rbiom
-#BiocManager::install("treeclimbR")
-#library(treeclimbR)
-#BiocManager::install("mia")
-#library(mia) # bioconductor
-
+remotes::install_github("david-barnett/microViz")
+library(microViz)
 # Load in bee/microbe samples
 load('data/allNetSums_final.RData')
 #source("~/Desktop/node_taxonomy_labels.R")
@@ -84,226 +78,222 @@ for (v in path_vars) {
 
 ###--- Function to lapply ALDEx3 Runs ---###
 
-run_aldex3 <- function(var, Y, md, nsample = 250, gamma = 0.5) {
+# Fit one ALDEx3 model for one pathogen column.
+# `rhs` is the rest of the formula after the pathogen, e.g.
+#   "(1 | Genus) + (1 | Site)", or NULL for the pathogen alone.
+run_aldex3 <- function(var, Y, md, rhs = "(1 | Genus) + (1 | Site)",
+                       method = "lme4", nsample = 250, gamma = 0.5) {
   message(format(Sys.time(), "%H:%M:%S"), "  Running ", var,
           " (", match(var, path_vars), " of ", length(path_vars), ")")
-  keep <- !is.na(md[[var]])                        # drop bees missing this pathogen
-  f <- as.formula(paste("~", var, "+ (1 | Genus) + (1 | Site)"))
+  f <- as.formula(paste("~", paste(c(var, rhs), collapse = " + ")))
+  keep <- complete.cases(md[, all.vars(f), drop = FALSE])   # drop bees with NA in any model variable
   set.seed(42)
   aldex(Y[, keep], f,
         data    = md[keep, ],
-        method  = "lme4",
+        method  = method,
         nsample = nsample,
         scale   = clr.sm,
         gamma   = gamma)
 }
 
+###--- general data prep ---###
+
+# Rename taxa to Genus_N once, so names are the same in every subset
+bee_ps  <- tax_fix(bee_ps)                       # fill missing genus names first
+key     <- taxa_names(bee_ps)                    # original ASV IDs
+bee_ps  <- tax_rename(bee_ps, rank = "Genus", sep = "_")
+asv_key <- data.frame(ASV = key, name = taxa_names(bee_ps))
+
+# Counts (taxa as rows) with rare taxa (< 5% of samples) pooled into "other"
+otu_2_aldex <- function(ps) {
+  Y <- as(otu_table(ps), "matrix")
+  if (!taxa_are_rows(ps)) Y <- t(Y)
+  rare <- rowMeans(Y > 0) < 0.05
+  rbind(Y[!rare, ], other = colSums(Y[rare, , drop = FALSE]))
+}
+
 ###--- All bee species ---###
 
-# Keep only samples with infection status, species and site recorded
-ald.md <- data.frame(sample_data(bee_ps))
-ald.ps <- prune_samples(complete.cases(ald.md[, c("NosemaCeranae", "Genus", "Site")]),
-                    bee_ps)
-ald.md <- data.frame(sample_data(ald.ps))
-
-# Raw counts, taxa as rows
-Y <- as(otu_table(ald.ps), "matrix")
-if (!taxa_are_rows(ald.ps)) Y <- t(Y)
-
-# Pool rare taxa (present in < 5% of samples) into one "other" row,
-# following ALDEx3 examples
-rare <- rowMeans(Y > 0) < 0.05
-Y <- rbind(Y[!rare, ], other = colSums(Y[rare, , drop = FALSE]))
-
-all.bee.fits <- setNames(lapply(path_vars, run_aldex3, Y = Y, md = ald.md), path_vars)
-
-# Run ALDEx3: infection effect with random intercepts for Genus (fewer factor levels) and site
-set.seed(42)
-fit <- aldex(Y,
-             ~ NosemaCeranae + (1 | Genus) + (1 | Site),
-             data    = ald.md,
-             method  = "lme4",   # exact mixed model; "blmm" is a faster approximation
-             nsample = 250,      # Monte Carlo draws; raise (e.g. 1000+) for final results
-             scale   = clr.sm,   # CLR scale model (like ALDEx2)
-             gamma   = 0.5)      # scale uncertainty; gamma = 0 means none
-
-# Results
-res <- summary(fit)
-head(res)                                         # check the column names
-res[res$parameter == "NosemaCeranaeInfected", ]    # infection effect per taxon
-
-### Plot ALDEx results
-par(mfrow=c(2,2))
-aldex.plot(fit, contrast="NosemaCeranaeInfected", plot='vol', main="Volcano plot")
-aldex.plot(fit, contrast="NosemaCeranaeInfected", plot='eff', main="Effect plot")
-aldex.plot(fit, contrast="NosemaCeranaeInfected", plot='MA', main="MA plot")
-aldex.plot(fit, contrast="NosemaCeranaeInfected", plot="water", 
-           water.col=c("orange", "purple"), main="Waterfall plot")
-
+allbee.fits <- setNames(lapply(path_vars, run_aldex3,
+                               Y   = otu_2_aldex(bee_ps),
+                               md  = data.frame(sample_data(bee_ps)),
+                               rhs = "(1 | Genus) + (1 | Site)"),
+                        path_vars)
+save(allbee.fits, file = "~/Desktop/allbee.fits.ALDExResults.RData")
 
 ###--- Bombus Only ---###
-# Keep only samples with infection status, species and site recorded
-ald.md <- data.frame(sample_data(bee_ps))
-ald.ps <- prune_samples(complete.cases(ald.md[, c("NosemaCeranae", "Genus", "Site")]),
-                        bee_ps)
-bombus_ps <- subset_samples(bee_ps, Genus == "Bombus")
-?prune_samples
+bombus_ps <- subset_samples(bee_ps, Genus == "Bombus") %>% # filter to bombus
+  prune_taxa(taxa_sums(.)>0, .) # remove zero-abundance taxa
 
-ald.md <- data.frame(sample_data(ald.ps))
+bombus.fits <- setNames(lapply(path_vars, run_aldex3,
+                               Y   = otu_2_aldex(bombus_ps),
+                               md  = data.frame(sample_data(bombus_ps)),
+                               rhs = "(1 | Site)"),
+                        path_vars)
+save(allbee.fits, file = "~/Desktop/bombus.fits.ALDExResults.RData")
 
+###--- Melissodes Only ---###
+mel_ps <- subset_samples(bee_ps, Genus == "Melissodes") %>% # filter to melissodes
+  prune_taxa(taxa_sums(.)>0, .) # remove zero-abundance taxa
 
-###--- Mellisodes Only ---###
-
+mel.fits <- setNames(lapply(path_vars, run_aldex3,
+                               Y   = otu_2_aldex(mel_ps),
+                               md  = data.frame(sample_data(mel_ps)),
+                               rhs = "(1 | Site)"),
+                        path_vars)
 
 ###--- Apis Only ---###
+apis_ps <- subset_samples(bee_ps, Genus == "Apis") %>% # filter to apis
+  prune_taxa(taxa_sums(.)>0, .) # remove zero-abundance taxa
 
+apis.fits <- setNames(lapply(path_vars, run_aldex3,
+                            Y   = otu_2_aldex(apis_ps),
+                            md  = data.frame(sample_data(apis_ps)),
+                            rhs = "(1 | Site)"),
+                     path_vars)
 
+###--- Lasioglossum Incompletum ---###
+lasio_ps <- subset_samples(bee_ps, GenusSpecies == "Lasioglossum incompletum") %>% # filter to everything but apis
+  prune_taxa(taxa_sums(.)>0, .) # remove zero-abundance taxa
 
-# ##--------------- ##
-# ## Run ANCOM-BC2  ##
-# ##--------------- ##
-# 
-# # For any ApicystisSpp
-# daa.apsp <- ancombc2(data = bee_ps,
-#                      tax_level = "Genus",
-#                      fix_formula = "ApicystisSpp",
-#                      rand_formula = "(1|Site) + (1|Genus)",
-#                      p_adj_method = "fdr", pseudo_sens = TRUE,
-#                      prv_cut = 0.10, lib_cut = 1000, s0_perc = 0.05,
-#                      group = "ApicystisSpp", struc_zero = TRUE, neg_lb = TRUE,
-#                      alpha = 0.05, n_cl = 2, verbose = TRUE,
-#                      global = FALSE, pairwise = FALSE,
-#                      dunnet = FALSE, trend = FALSE,
-#                      iter_control = list(tol = 1e-2, max_iter = 50, verbose = TRUE),
-#                      em_control = list(tol = 1e-5, max_iter = 100),
-#                      lme_control = lme4::lmerControl())
-# 
-# ##----------------------- ##
-# ## Plot ANCOM-BC2 results ##
-# ##----------------------- ##
-# # prepare the data
-# res_prim <- daa.apsp$res
-# 
-# term <- "ApicystisSppInfected"
-# 
-# df_path <- res_prim %>%
-#   dplyr::select(taxon,
-#                 lfc    = paste0("lfc_",term),
-#                 se     = paste0("se_",term),
-#                 diff   = paste0("diff_",term),
-#                 robust = paste0("diff_robust_", term))
-# 
-# df_fig_path <- df_path %>%
-#   filter(diff == 1) %>%
-#   arrange(desc(lfc)) %>%
-#   mutate(direction = ifelse(lfc > 0, "Higher in infected", "Lower in infected"),
-#          color  = ifelse(robust, "aquamarine3", "black"))
-# 
-# # make taxon into a factor in the order of positive to negative LFC
-# df_fig_path$taxon  <- factor(df_fig_path$taxon, levels = df_fig_path$taxon)
-# df_fig_path$direction <- factor(df_fig_path$direction,
-#                              levels = c("Higher in infected", "Lower in infected"))
-# 
-# fig_path <- df_fig_path %>%
-#   ggplot(aes(x = taxon, y = lfc, fill = direction)) +
-#   geom_bar(stat = "identity", width = 0.7, color = "black",
-#            position = position_dodge(width = 0.4)) +
-#   geom_errorbar(aes(ymin = lfc - se, ymax = lfc + se),
-#                 width = 0.2, position = position_dodge(0.05), color = "black") +
-#   labs(x = NULL, y = "Log fold change",
-#        title = "Log fold changes: pathogen-infected vs. uninfected bees",
-#        caption = "Error bars: ± 1 SE. Taxon labels in aquamarine passed the pseudo-count sensitivity analysis.") +
-#   scale_fill_discrete(name = NULL) +
-#   theme_bw() +
-#   theme(plot.title = element_text(hjust = 0.5),
-#         panel.grid.minor.y = element_blank(),
-#         axis.text.x = element_text(angle = 60, hjust = 1,
-#                                    color = df_fig_path$color))
-# fig_path
+lasio.fits <- setNames(lapply(path_vars, run_aldex3,
+                                Y   = otu_2_aldex(lasio_ps),
+                                md  = data.frame(sample_data(lasio_ps)),
+                                rhs = "(1 | Site)"),
+                         path_vars)
 
-# ##-------------------- ##
-# ## TreeclimbR Analysis ##
-# ##-------------------- ##
-# 
-# path_vars  <- c("AnyPathogen", "ApicystisSpp", "AscosphaeraSpp", "CrithidiaBombi", "CrithidiaExpoeki",
-#                 "CrithidiaSpp", "NosemaCeranae", "NosemaBombi")
-# 
-# # format data for treeclimbR (it uses TreeSummarizedExperiment objects -> tse)
-# tse <- convertFromPhyloseq(bee_ps)
-# 
-# # 1. Add aggregated counts for every internal node
-# all_nodes <- showNode(tree = rowTree(tse), only.leaf = FALSE) # put nodes into object
-# tse_agg <- aggTSE(x = tse, rowLevel = all_nodes, rowFun = sum) # sum reads at each node
-# 
-# # 2. Run DA on all leaves and nodes
-# # re-run from "design <-..." with each pathogen
-# md <- colData(tse_agg) # get metadata from tse object
-# design <- model.matrix(~ Genus + Site + ApicystisSpp, data = md) # define experiment, and which parasite
-# da_res <- runDA(tse_agg, assay = "counts", option = "glmQL",
-#                 design = design, contrast = NULL,  # NULL tests the last coefficient
-#                 filter_min_count = 10)
-# da_tbl <- nodeResult(da_res.apsp, n = Inf, type = "DA")
-# 
-# # 3. Propose candidate resolutions, 4. pick the best one
-# cand <- getCand(tree = rowTree(tse_agg), score_data = da_tbl,
-#                 node_column = "node", p_column = "PValue",
-#                 sign_column = "logFC", message = FALSE)
-# best <- evalCand(tree = rowTree(tse_agg), levels = cand$candidate_list,
-#                  score_data = da_tbl, node_column = "node",
-#                  p_column = "PValue", sign_column = "logFC")
-# topNodes(best)   # final significant nodes/leaves with direction
-# 
-# #write_rds(da_res, file = "~/Desktop/beeMicrobees_treeclimbR_NosemaBombi_11-19-26.rds")
-# 
-# da_res.apsp <- readRDS("~/Desktop/beeMicrobees_treeclimbR_ApicystisSpp_11-18-26.rds")
+###--- Non-Apis Bees ---###
+all.indiv.mets %>% group_by(GenusSpecies) %>% summarize(num_indivs = n()) %>% view()
+nonapis_ps <- subset_samples(bee_ps, Genus != "Apis") %>% # filter to everything but apis
+  prune_taxa(taxa_sums(.)>0, .) # remove zero-abundance taxa
 
-##----------------- ##
-## TreeclimbR Plots ##
-##----------------- ##
+nonapis.fits <- setNames(lapply(path_vars, run_aldex3,
+                                Y   = otu_2_aldex(nonapis_ps),
+                                md  = data.frame(sample_data(nonapis_ps)),
+                                rhs = "(1 | Site) + (1 | Genus)"),
+                         path_vars)
 
-### Prep data for plotting
+###--- Non-Abundant Bees ---###
+bee_counts <- table(sample_data(bee_ps)$GenusSpecies) # tally bee species abundance
+keep_species <- names(bee_counts)[bee_counts < 100] # subset to the names of species with >100 indivs
 
-## Label nodes with taxonomy
+lowabund_ps <- prune_samples(sample_data(bee_ps)$GenusSpecies %in% keep_species, bee_ps)  %>% # filter to non-abundant bees
+  prune_taxa(taxa_sums(.)>0, .) # remove zero-abundance taxa
+lowabund_ps
 
-# extract the tree, taxonomy table (rows are asvs, columns are tax levels), and top flagged nodes
-tree <- rowTree(tse) # same tree as rowTree(tse_agg)
-tax  <- as.data.frame(rowData(tse)) # ASV-level taxonomy
-sel_nodes <- topNodes(best, n = nrow(best$output), p_value = 0.05)$node
-node_labels <- label_nodes_by_taxonomy(nodes = sel_nodes, tree = tree, tax = tax)
+lowabund.fits <- setNames(lapply(path_vars, run_aldex3,
+                                Y   = otu_2_aldex(lowabund_ps),
+                                md  = data.frame(sample_data(lowabund_ps)),
+                                rhs = "(1 | Site) + (1 | Family)"),
+                         path_vars)
 
-## prep the dataframe for plotting log fold change values
-df_treeclimb_lfc <- da_tbl %>%
-  dplyr::filter(node %in% sel_nodes) %>%
-  dplyr::left_join(node_labels, by = "node") %>%
-  # edgeR's QL F-test has 1 df here (infected vs not), so F = t^2 and SE = |logFC| / sqrt(F)
-  dplyr::mutate(se = abs(logFC) / sqrt(F), # calculate approximate standard error
-                direction = ifelse(logFC > 0, "Higher in infected",
-                                "Lower in infected")) %>%
-  dplyr::arrange(desc(logFC)) # arrange by lfc values, high to low
+daa.fits.list <- list(allbee.fits, bombus.fits, apis.fits,
+                      mel.fits, lasio.fits, nonapis.fits, lowabund.fits)
 
-df_treeclimb_lfc$label  <- factor(df_treeclimb_lfc$label, levels = df_treeclimb_lfc$label)
-df_treeclimb_lfc$direction <- factor(df_treeclimb_lfc$direction,
-                                     levels = c("Higher in infected", "Lower in infected"))
+# Save the DAA fits to a file
+save(daa.fits.list, file = "./data/beeMicrobes_differential_abundance_fits.Rdata")
 
-# Results table for export
-res_table_treeclimb <- df_treeclimb_lfc %>%
-  dplyr::select(node, label, shared_rank, shared_name, n_asv,
-                logFC, se, PValue, FDR)
+##-------------------- ##
+## Plot ALDEx3 results ##
+##-------------------- ##
+# Wrapper function for the four diagnostic and results plots
+aldex.summary.plots <- function(fit) {
+  path_name <- grep("Infected$", rownames(fit$X), value = TRUE)   # e.g. "NosemaCeranaeInfected"
+  
+  old_par <- par(mfrow = c(2, 2))
+  on.exit(par(old_par)) # restore layout afterwards
+  
+  plot1 <- function(type, title, ...) {
+    do.call(aldex.plot, list(fit, contrast = path_name, plot = type,
+                             main = paste(title, "-", path_name), ...))
+    }
+  plot1("vol",   "Volcano plot")
+  plot1("eff",   "Effect plot")
+  plot1("MA",    "MA plot")
+  plot1("water", "Waterfall plot", water.col = c("orange", "purple"))
+}
 
-### Log fold change plots ###
+###--- All Bee Species Plots ---###
+# look at these one at a time
+aldex.summary.plots(fit = allbee.fits$AnyPathogen) # Any Pathogen
+aldex.summary.plots(fit = allbee.fits$ApicystisSpp) # Apicystis
+aldex.summary.plots(fit = allbee.fits$AscosphaeraSpp) # Ascosphaera
+aldex.summary.plots(fit = allbee.fits$CrithidiaBombi) # Crithidia bombi
+aldex.summary.plots(fit = allbee.fits$CrithidiaExpoeki) # Crithidia expoeki
+aldex.summary.plots(fit = allbee.fits$CrithidiaSpp) # Crithidia spp
+aldex.summary.plots(fit = allbee.fits$NosemaCeranae) # Nosema ceranae
+aldex.summary.plots(fit = allbee.fits$NosemaBombi) # Nosema bombi
 
-wf.plot.apsp <- ggplot(df_treeclimb_lfc,
-                       aes(x = label, y = logFC, fill = direction)) +
-  geom_bar(stat = "identity", width = 0.7, color = "black") +
-  geom_errorbar(aes(ymin = logFC - se, ymax = logFC + se),
-                width = 0.2, color = "black") +
-  geom_hline(yintercept = 0, linewidth = 0.3) +
-  labs(x = NULL,
-       y = "log2 fold change\n(infected vs. uninfected with Apicystis)") +
-  scale_fill_discrete(name = NULL, drop = FALSE) +
-  theme_bw() +
-  theme(axis.text.x = element_text(angle = 60, hjust = 1))
-wf.plot.apsp
+###--- Bombus Plots ---###
+# look at these one at a time
+aldex.summary.plots(fit = bombus.fits$AnyPathogen) # Any Pathogen
+aldex.summary.plots(fit = bombus.fits$ApicystisSpp) # Apicystis
+aldex.summary.plots(fit = bombus.fits$AscosphaeraSpp) # Ascosphaera
+aldex.summary.plots(fit = bombus.fits$CrithidiaBombi) # Crithidia bombi
+aldex.summary.plots(fit = bombus.fits$CrithidiaExpoeki) # Crithidia expoeki
+aldex.summary.plots(fit = bombus.fits$CrithidiaSpp) # Crithidia spp
+aldex.summary.plots(fit = bombus.fits$NosemaCeranae) # Nosema ceranae
+aldex.summary.plots(fit = bombus.fits$NosemaBombi) # Nosema bombi
+sig_all <- lapply(bombus.fits, function(f) {
+  s <- summary(f)
+  subset(s, grepl("Infected$", parameter) & p.val.adj < 0.05)
+})
 
-### Phylogeny plots ###
+sig_all
+sapply(sig_all, nrow)   # number of significant taxa per pathogen
+###--- Apis Plots ---###
+# look at these one at a time
+aldex.summary.plots(fit = apis.fits$AnyPathogen) # Any Pathogen
+aldex.summary.plots(fit = apis.fits$ApicystisSpp) # Apicystis
+aldex.summary.plots(fit = apis.fits$AscosphaeraSpp) # Ascosphaera
+aldex.summary.plots(fit = apis.fits$CrithidiaBombi) # Crithidia bombi
+aldex.summary.plots(fit = apis.fits$CrithidiaExpoeki) # Crithidia expoeki
+aldex.summary.plots(fit = apis.fits$CrithidiaSpp) # Crithidia spp
+aldex.summary.plots(fit = apis.fits$NosemaCeranae) # Nosema ceranae
+aldex.summary.plots(fit = apis.fits$NosemaBombi) # Nosema bombi
+
+###--- Melissodes Plots ---###
+# look at these one at a time
+aldex.summary.plots(fit = mel.fits$AnyPathogen) # Any Pathogen
+aldex.summary.plots(fit = mel.fits$ApicystisSpp) # Apicystis
+aldex.summary.plots(fit = mel.fits$AscosphaeraSpp) # Ascosphaera
+aldex.summary.plots(fit = mel.fits$CrithidiaBombi) # Crithidia bombi
+aldex.summary.plots(fit = mel.fits$CrithidiaExpoeki) # Crithidia expoeki
+aldex.summary.plots(fit = mel.fits$CrithidiaSpp) # Crithidia spp
+aldex.summary.plots(fit = mel.fits$NosemaCeranae) # Nosema ceranae
+aldex.summary.plots(fit = mel.fits$NosemaBombi) # Nosema bombi
+
+###--- Lasioglossum incompletum Plots ---###
+# look at these one at a time
+aldex.summary.plots(fit = lasio.fits$AnyPathogen) # Any Pathogen
+aldex.summary.plots(fit = lasio.fits$ApicystisSpp) # Apicystis
+aldex.summary.plots(fit = lasio.fits$AscosphaeraSpp) # Ascosphaera
+aldex.summary.plots(fit = lasio.fits$CrithidiaBombi) # Crithidia bombi
+aldex.summary.plots(fit = lasio.fits$CrithidiaExpoeki) # Crithidia expoeki
+aldex.summary.plots(fit = lasio.fits$CrithidiaSpp) # Crithidia spp
+aldex.summary.plots(fit = lasio.fits$NosemaCeranae) # Nosema ceranae
+aldex.summary.plots(fit = lasio.fits$NosemaBombi) # Nosema bombi
+
+###--- Non-Apis Plots ---###
+# look at these one at a time
+aldex.summary.plots(fit = nonapis.fits$AnyPathogen) # Any Pathogen
+aldex.summary.plots(fit = nonapis.fits$ApicystisSpp) # Apicystis
+aldex.summary.plots(fit = nonapis.fits$AscosphaeraSpp) # Ascosphaera
+aldex.summary.plots(fit = nonapis.fits$CrithidiaBombi) # Crithidia bombi
+aldex.summary.plots(fit = nonapis.fits$CrithidiaExpoeki) # Crithidia expoeki
+aldex.summary.plots(fit = nonapis.fits$CrithidiaSpp) # Crithidia spp
+aldex.summary.plots(fit = nonapis.fits$NosemaCeranae) # Nosema ceranae
+aldex.summary.plots(fit = nonapis.fits$NosemaBombi) # Nosema bombi
+
+###--- Low Abundance Species Plots ---###
+# look at these one at a time
+aldex.summary.plots(fit = lowabund.fits$AnyPathogen) # Any Pathogen
+aldex.summary.plots(fit = lowabund.fits$ApicystisSpp) # Apicystis
+aldex.summary.plots(fit = lowabund.fits$AscosphaeraSpp) # Ascosphaera
+aldex.summary.plots(fit = lowabund.fits$CrithidiaBombi) # Crithidia bombi
+aldex.summary.plots(fit = lowabund.fits$CrithidiaExpoeki) # Crithidia expoeki
+aldex.summary.plots(fit = lowabund.fits$CrithidiaSpp) # Crithidia spp
+aldex.summary.plots(fit = lowabund.fits$NosemaCeranae) # Nosema ceranae
+aldex.summary.plots(fit = lowabund.fits$NosemaBombi) # Nosema bombi
+
 
